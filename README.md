@@ -1,7 +1,11 @@
-# Idlewild
+<p align="center"><img src="docs/images/icon.png" width="128" alt="Idlewild icon"></p>
+
+<h1 align="center">Idlewild</h1>
 
 A macOS menu bar app that notices when a process has been running away with a
 CPU core or with the machine's memory, works out *why*, and offers to stop it.
+
+<p align="center"><img src="docs/images/menu.png" width="266" alt="Idlewild's menu naming a process that is running away"></p>
 
 Activity Monitor tells you what is busy once you go and look. Idlewild watches
 for you and says something when a process has been holding a core, or growing,
