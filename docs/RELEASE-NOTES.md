@@ -1,3 +1,23 @@
+# Idlewild 1.5.0
+
+Idlewild now lists the apps holding a lot of memory while doing nothing.
+
+A Mac without room for one big thing — a local model, a virtual machine — is
+often not swapping at all: macOS has compressed what nobody is using and the
+pressure looks normal, so nothing is wrong and nothing is warned of. The menu
+now answers the question you actually have, which is what you could close to get
+the memory back. Under **Idle and holding memory** it shows, for example:
+
+> java — 4.1 GB, idle for 75 min
+
+An app is listed once its processes together hold more than your memory
+threshold and it has used under 1% of a core, every minute, for half an hour.
+Each one is a submenu with Quit and Force Quit: an app is asked to quit the
+normal way, so an editor with an unsaved document can still prompt you; a group
+of command-line processes sharing a name is stopped together. There is no
+notification and no flame — nothing is wrong, the list is simply there when you
+go looking.
+
 # Idlewild 1.4.0
 
 Idlewild now keeps a history of memory, beside the history of CPU time.
