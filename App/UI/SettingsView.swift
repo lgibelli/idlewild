@@ -243,7 +243,8 @@ private struct MemoryPane: View {
                 ? "Alert me when a process uses more than **\(Int(share))%** of memory (\(shareText)), "
                   + "has been growing steadily for **\(minutes(sustain))**, and at that rate would fill "
                   + "memory within **\(Int(fillHours)) hour\(Int(fillHours) == 1 ? "" : "s")**. "
-                  + "Also warn when the Mac has been swapping heavily for ten minutes, and say which apps hold the memory."
+                  + "Also warn when the Mac has been swapping heavily for ten minutes, and say which apps hold the memory. "
+                  + "In the menu, list apps holding that much that have been idle for half an hour."
                 : "Memory is not being watched.")
 
             GroupBox {

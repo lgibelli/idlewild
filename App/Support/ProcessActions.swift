@@ -29,6 +29,46 @@ enum ProcessActions {
 
     static func isAlive(pid: pid_t) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
 
+    // MARK: - Quitting an idle app
+
+    /// The processes macOS knows as apps, as opposed to their helpers.
+    @MainActor
+    private static func apps(_ pids: [pid_t]) -> [NSRunningApplication] {
+        pids.compactMap { NSRunningApplication(processIdentifier: $0) }
+            .filter { $0.activationPolicy != .prohibited }
+    }
+
+    /// Whether quitting these processes means quitting an app, which is what
+    /// the menu then calls it.
+    @MainActor
+    static func isApp(pids: [pid_t]) -> Bool { !apps(pids).isEmpty }
+
+    /// Quits every process of an idle app. An app is asked to quit the way the
+    /// Dock asks, so an editor with a document open can ask about it, and its
+    /// helpers go with it. Anything else is sent SIGTERM, which a build's
+    /// daemons take as the end of the build. Forced, every process is sent
+    /// SIGKILL.
+    ///
+    /// The list can be a minute old, and a menu left open older than that, so
+    /// only the processes that were listed are touched, not whatever has been
+    /// given one of their pids since.
+    @MainActor
+    static func quit(_ members: [IdleMemory.Member], force: Bool) -> Result {
+        let pids = members.filter(\.isStillRunning).map(\.pid)
+        guard !pids.isEmpty else { return .gone }
+        if !force {
+            let asked = apps(pids).map { $0.terminate() }
+            if asked.contains(true) { return .ok }
+        }
+        let results = pids.map { force ? forceKill(pid: $0) : quit(pid: $0) }
+        // One that was stopped is the answer; then one that could not be.
+        if results.contains(where: { if case .ok = $0 { return true }; return false }) { return .ok }
+        if results.contains(where: { if case .notPermitted = $0 { return true }; return false }) {
+            return .notPermitted
+        }
+        return results.first { if case .failed = $0 { return true }; return false } ?? .gone
+    }
+
     /// Whether a signal from us would land. A process belonging to another user
     /// cannot be stopped, so a rule to stop it every time would be a promise
     /// Idlewild could never keep.

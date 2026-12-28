@@ -365,6 +365,129 @@ func memoryHistory(_ dir: String) -> Bool {
     return ok
 }
 
+/// When an app counts as idle, decided on CPU time made up for it: a minute at
+/// a time whatever the scan interval, a tick is not work, a busy minute is.
+func idleDecision() -> Bool {
+    var ok = true
+    func expect(_ c: Bool, _ what: String) { if !c { print("  wrong: " + what); ok = false } }
+    /// Scans of `scan` seconds for `seconds`, app "a" using `cores` throughout.
+    /// Returns when it was idle since, scan by scan.
+    func run(_ w: inout IdleWatch, _ t: inout Double, _ seconds: Double, scan: Double,
+             cores: Double, watched: Bool = true) -> [Double?] {
+        var seen: [Double?] = []
+        for _ in 0..<Int((seconds / scan).rounded()) {
+            t += scan
+            w.add(at: t, span: scan, cpu: ["a": cores * scan], watching: watched ? ["a"] : [])
+            seen.append(w.idleSince("a", at: t))
+        }
+        return seen
+    }
+
+    for scan in [5.0, 30.0, 120.0, 300.0] {
+        let at = " at \(Int(scan)) s scans"
+        var w = IdleWatch(), t = 1000.0
+        let before = run(&w, &t, 1800 - scan, scan: scan, cores: 0.001)
+        expect(!before.contains { $0 != nil }, "listed before half an hour" + at)
+        expect(run(&w, &t, scan, scan: scan, cores: 0.001) == [1000], "not listed after half an hour, or idle since the wrong time" + at)
+        // A minute of work, or the one scan that covers it.
+        let busy = max(60, scan)
+        expect(run(&w, &t, busy, scan: scan, cores: 0.05).last == .some(nil), "still listed after a busy minute" + at)
+        let back = t
+        let again = run(&w, &t, 1800, scan: scan, cores: 0)
+        expect(again.dropLast().allSatisfy { $0 == nil } && again.last == .some(back),
+               "the clock did not start again after the busy minute" + at)
+    }
+
+    // One garbage collection, 0.3 CPU-seconds in a minute, is not work.
+    var g = IdleWatch(), tg = 1000.0
+    _ = run(&g, &tg, 1800, scan: 30, cores: 0)
+    tg += 30; g.add(at: tg, span: 30, cpu: ["a": 0.3], watching: ["a"])
+    expect(g.idleSince("a", at: tg) == 1000, "a tick ended it")
+    expect(run(&g, &tg, 30, scan: 30, cores: 0) == [1000], "a tick ended it once its minute closed")
+
+    // A minute not over yet that has used a minute's allowance ends it now.
+    var p = IdleWatch(), tp = 1000.0
+    _ = run(&p, &tp, 1800, scan: 5, cores: 0)
+    tp += 5; p.add(at: tp, span: 5, cpu: ["a": 1], watching: ["a"])
+    expect(p.idleSince("a", at: tp) == nil, "still listed while using a core")
+
+    // Out of the watched apps for one scan, it starts again from scratch.
+    var f = IdleWatch(), tf = 1000.0
+    _ = run(&f, &tf, 1800, scan: 30, cores: 0)
+    _ = run(&f, &tf, 30, scan: 30, cores: 0, watched: false)
+    expect(!run(&f, &tf, 1770, scan: 30, cores: 0).contains { $0 != nil }, "remembered across a scan it was not watched")
+
+    var r = IdleWatch(), tr = 1000.0
+    _ = run(&r, &tr, 1800, scan: 30, cores: 0)
+    r.reset()
+    expect(r.idleSince("a", at: tr) == nil, "remembered across a reset")
+
+    print("  idle decision: " + (ok ? "as expected" : "wrong"))
+    return ok
+}
+
+/// A process that takes memory and then sleeps is listed, once idle for the
+/// shortened wait, under its own name with its pid and its memory; one the
+/// same size keeping a core busy is not; the idle one leaves the list when it
+/// exits. The threshold is -memoryShareThreshold on the command line.
+func idleHolding(_ idler: String, _ busy: String) -> Bool {
+    let d = Detector(settings: AppSettings())
+    d.idleWatch = IdleWatch(step: 2, after: 8)
+    Thread.sleep(forTimeInterval: 0.1)
+    _ = d.scan()
+    func start(_ path: String, _ args: [String] = []) -> Process {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        try! p.run()
+        return p
+    }
+    let i = start(idler), b = start(busy, ["busy"])
+    defer { kill(i.processIdentifier, SIGKILL); kill(b.processIdentifier, SIGKILL) }
+    let began = Date()
+    let iname = (idler as NSString).lastPathComponent, bname = (busy as NSString).lastPathComponent
+    var busyListed = false
+    var found: (holder: IdleMemory.Holder, after: TimeInterval)?
+    for _ in 0..<40 {
+        Thread.sleep(forTimeInterval: 1)
+        _ = d.scan()
+        if d.idle?.holders.contains(where: { $0.name == bname }) == true { busyListed = true }
+        if let h = d.idle?.holders.first(where: { $0.name == iname }) {
+            found = (h, Date().timeIntervalSince(began))
+            break
+        }
+    }
+    guard let found else { print("  the idle process was never listed"); return false }
+    for _ in 0..<4 {                         // the busy one has had as long, and longer
+        Thread.sleep(forTimeInterval: 1)
+        _ = d.scan()
+        if d.idle?.holders.contains(where: { $0.name == bname }) == true { busyListed = true }
+    }
+    // Quit acts only on the processes that were listed: this one, not one that
+    // has been given its pid since, and not one that has exited.
+    guard let m = found.holder.members.first(where: { $0.pid == i.processIdentifier }) else {
+        print("  listed without its pid"); return false
+    }
+    let reused = IdleMemory.Member(pid: m.pid, bytes: m.bytes, startAbs: m.startAbs &+ 1)
+    let known = m.isStillRunning && !reused.isStillRunning
+    kill(i.processIdentifier, SIGKILL)
+    i.waitUntilExit()
+    let told = known && !m.isStillRunning
+    Thread.sleep(forTimeInterval: 0.5)
+    _ = d.scan()
+    let gone = d.idle?.holders.contains { $0.name == iname } != true
+
+    let h = found.holder
+    let expected = Double(ProcessInfo.processInfo.physicalMemory) * 0.0075
+    print(String(format: "  %@ after %.0f s, pid %@; busy one listed: %@; gone once it exited: %@; told from a reused pid: %@",
+                 h.text, found.after, h.members.map { String($0.pid) }.joined(separator: ", "),
+                 busyListed ? "yes" : "no", gone ? "yes" : "no", told ? "yes" : "no"))
+    // The clock can start up to a scan before the process does: a new app's
+    // first scan covers the time since the one before.
+    return found.after >= 7 && told
+        && Double(h.bytes) >= expected * 0.9 && !busyListed && gone
+}
+
 let a = CommandLine.arguments
 switch a.count > 2 ? a[1] : "" {
 case "exec":  exit(execNaming(a[2]) ? 0 : 1)
@@ -372,9 +495,28 @@ case "wraps": exit(wraps(a[2]) ? 0 : 1)
 case "busy":  exit(machineLoad(a[2]) ? 0 : 1)
 case "swap":  exit(swapDecision() ? 0 : 1)
 case "memory": exit(memoryHistory(a[2]) ? 0 : 1)
-default:      print("usage: engine-test exec SPINNER | wraps DIR | busy SPINNER | swap - | memory DIR"); exit(2)
+case "idle":  exit(idleDecision() ? 0 : 1)
+case "holding": exit(a.count > 3 && idleHolding(a[2], a[3]) ? 0 : 1)
+default:      print("usage: engine-test exec SPINNER | wraps DIR | busy SPINNER | swap - | memory DIR | idle - | holding IDLER BUSY"); exit(2)
 }
 SWIFT
+# Takes 0.75% of the Mac's memory, touching every page so it counts, and then
+# either sleeps or keeps a core busy. Copied under a second name for the busy
+# one, so the two are filed as different apps.
+cat > "$WORK/holder.swift" <<'SWIFT'
+import Foundation
+let bytes = Int(ProcessInfo.processInfo.physicalMemory / 400 * 3)
+let p = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 16384)
+memset(p, 1, bytes)
+if CommandLine.arguments.dropFirst().first == "busy" {
+    var x = 0.0
+    while true { x += 1.0; if x > 1e18 { x = 0 } }
+}
+while true { Thread.sleep(forTimeInterval: 60) }
+SWIFT
+swiftc -O -o "$WORK/idlewild_test_idler" "$WORK/holder.swift" || exit 1
+cp "$WORK/idlewild_test_idler" "$WORK/idlewild_test_busyholder"
+
 swiftc -swift-version 5 -target arm64-apple-macos14.0 -o "$WORK/engine-test" \
     App/Engine/Detector.swift App/Engine/History.swift App/Engine/ProcessSampler.swift \
     App/Support/AppSettings.swift "$WORK/engine/main.swift" || exit 1
@@ -388,6 +530,10 @@ check $? "a machine kept busy by many processes is reported busy, and the spinne
 check $? "heavy swapping is told from one burst and from reading back alone, and an episode ends once it has eased or stopped writing"
 "$WORK/engine-test" memory "$WORK"
 check $? "a scan files every app's memory and the swap, and a history from before there was memory still loads"
+"$WORK/engine-test" idle -
+check $? "an app counts as idle a minute at a time whatever the scan interval: a tick is not work, a busy minute is"
+"$WORK/engine-test" holding "$WORK/idlewild_test_idler" "$WORK/idlewild_test_busyholder" -memoryShareThreshold 0.5
+check $? "a process holding memory and doing nothing is listed once idle long enough, and one keeping a core busy is not"
 
 echo
 echo "--- watch output ---"; sed 's/^/  /' "$LOG" | head -30

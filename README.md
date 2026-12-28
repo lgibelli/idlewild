@@ -232,6 +232,54 @@ window of them. "System & short-lived processes" is what the history draws as
 System & kernel, named here for what most of it is on a machine that is
 building: programs that started and finished between two scans.
 
+## Idle apps holding memory
+
+A Mac without room for one big thing, a local model or a virtual machine, is
+usually not swapping. macOS compresses what nobody is using and the pressure
+stays normal, so there is nothing to warn of. The question then is what could
+be closed to make room, and Activity Monitor answers half of it: it sorts by
+memory or by CPU, never by both.
+
+This was written after a Gradle build left its two daemons behind: 4.1 GB
+between them, untouched for 75 minutes, on a 24 GB Mac that had compressed
+10 GB and would not load a model. Idlewild said nothing, and by its own rules
+it was right: neither daemon used any CPU, neither was growing, and the Mac was
+not swapping.
+
+So the menu lists the apps holding a lot of memory while doing nothing:
+
+> Idle and holding memory
+>
+> java — 4.1 GB, idle for 75 min
+
+An app is listed when its processes together hold more than the memory
+threshold (default 10%) and it has used under 1% of one core in every minute for
+half an hour. Its processes are added up under the name CPU History uses, so a
+build's two daemons are one java, as a browser's forty helpers are one browser.
+CPU time is judged a minute at a time whatever the scan interval, so one garbage
+collection is not work, and a scan every five seconds judges no more harshly
+than one every two minutes. The half hour starts when Idlewild does, and again
+after the Mac has slept.
+
+Each app is a submenu with Quit and Force Quit. Quit asks an app to quit the way
+the Dock does, so an editor with a document open can ask about it; anything that
+is not an app is sent SIGTERM, which a build's daemons take as the end of the
+build. A group of programs that share a name says how many it will stop: Quit
+All 3 Processes. The figure counts what macOS has compressed, as Activity
+Monitor's Memory column does, so quitting can free less than it says, and the
+submenu says that too.
+
+There is no notification and no flame. Nothing is wrong: an app left open is
+allowed to be idle, and the list is for someone who has come looking for memory.
+It is not tied to memory pressure either, because there was none: the pressure
+was normal for as long as those daemons sat there. The allowlist applies, so
+something kept running on purpose (Docker's VM is on it by default) is not
+listed.
+
+It costs no measurement. Each app's CPU time and the memory it held are what the
+history is handed on every scan; the processes are summed only for an app
+already due.
+
 ## Where the CPU went
 
 CPU History draws the last 24 hours, 7 days or 30 days as a radial bar chart:

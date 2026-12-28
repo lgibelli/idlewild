@@ -313,6 +313,114 @@ struct SwapWatch {
     }
 }
 
+/// Apps holding a large share of memory while doing nothing at all: a build's
+/// daemons left behind when it finished, an editor nobody has touched since
+/// lunch. Nothing is wrong, so nothing is raised, no notification and no flame.
+/// But when memory is wanted, for a model or a virtual machine, the question is
+/// what could be closed to get it, and Activity Monitor answers half of it: it
+/// sorts by memory or by CPU, never by both.
+///
+/// Not tied to memory pressure or to swapping. The case this was written for
+/// had neither: macOS had compressed ten gigabytes and the pressure was normal,
+/// with 4 GB in two idle Gradle daemons.
+struct IdleMemory {
+    struct Member {
+        let pid: pid_t
+        let bytes: UInt64
+        /// When the process started. A pid is used again once its process is
+        /// gone; a pid and a start time are one process for good.
+        let startAbs: UInt64
+
+        /// Whether this process is still running, rather than another that has
+        /// been given its pid since the list was made.
+        var isStillRunning: Bool { sampleProc(pid)?.startAbs == startAbs }
+    }
+
+    struct Holder {
+        let name: String
+        /// Every process of the app added up, as for the swap warning.
+        let bytes: UInt64
+        /// Largest first. What Quit acts on.
+        let members: [Member]
+        let idleSince: Date
+
+        var idleFor: TimeInterval { Date().timeIntervalSince(idleSince) }
+        var share: Double { Double(bytes) / Double(HostMemory.physical) }
+
+        /// "java — 4.1 GB, idle for 75 min"
+        var text: String {
+            "\(name) \u{2014} \(formatBytes(bytes)), idle for \(formatDuration(idleFor))"
+        }
+    }
+
+    /// Largest first.
+    let holders: [Holder]
+}
+
+/// Decides when an app has been idle long enough to list, from the CPU time it
+/// used scan by scan. Kept apart from the detector, like SwapWatch, so the
+/// decision can be tested on figures made up for it.
+struct IdleWatch {
+    /// CPU time is judged a minute at a time however often the scans come, so
+    /// one garbage collection is not work, and a scan every five seconds judges
+    /// no more harshly than one every two minutes.
+    let step: TimeInterval
+    /// How long an app has to stay idle before it is listed. Long enough that
+    /// an app left while its user makes a coffee is not; short enough that a
+    /// build's daemons are, by the time the memory is wanted.
+    let after: TimeInterval
+    /// Idle is under 1% of one core in every minute, 0.6 CPU-seconds. An idle
+    /// Java daemon uses a tenth of that; anything a person is using, or that is
+    /// working for them, uses more.
+    static let idleBelow = 0.01
+
+    init(step: TimeInterval = 60, after: TimeInterval = 1800) {
+        self.step = step
+        self.after = after
+    }
+
+    private struct App {
+        var stepStart: TimeInterval
+        var stepCPU = 0.0
+        var idleSince: TimeInterval?
+    }
+    private var apps: [String: App] = [:]
+
+    mutating func reset() { apps.removeAll() }
+
+    /// Takes one scan: when it ended, the seconds it covered, the CPU-seconds
+    /// each app used in it, and the apps to watch. An app not among them is
+    /// forgotten, and its clock starts again if it comes back.
+    mutating func add(at t: TimeInterval, span: TimeInterval, cpu: [String: Double], watching names: [String]) {
+        var next: [String: App] = [:]
+        for name in names {
+            var a = apps[name] ?? App(stepStart: t - span)
+            a.stepCPU += cpu[name] ?? 0
+            let elapsed = t - a.stepStart
+            if elapsed >= step {
+                if a.stepCPU / elapsed >= Self.idleBelow {
+                    a.idleSince = nil
+                } else if a.idleSince == nil {
+                    a.idleSince = a.stepStart
+                }
+                a.stepStart = t
+                a.stepCPU = 0
+            }
+            next[name] = a
+        }
+        apps = next
+    }
+
+    /// When the app became idle, if it has been idle for `after` and still is.
+    /// A minute not yet over that has already used a minute's allowance ends
+    /// it now, rather than when the minute closes.
+    func idleSince(_ name: String, at t: TimeInterval) -> TimeInterval? {
+        guard let a = apps[name], let since = a.idleSince, t - since >= after,
+              a.stepCPU < Self.idleBelow * step else { return nil }
+        return since
+    }
+}
+
 private struct MemPoint {
     let t: Double        // seconds, timeIntervalSinceReferenceDate
     let bytes: UInt64
@@ -430,6 +538,11 @@ final class Detector: @unchecked Sendable {
     /// The last whole window of swap traffic, heavy or not, for the log line
     /// that says why a warning ended.
     var swapWindow: SwapWindow? { swapWatch.window }
+    /// Replaced only by the end-to-end test, which cannot wait half an hour.
+    var idleWatch = IdleWatch()
+    /// Set while some app holds a large share of memory and has been idle long
+    /// enough to list. See IdleMemory.
+    private(set) var idle: IdleMemory?
 
     /// CPU time used since the last takeUsage(), by app, for the history. The
     /// deltas are computed for detection anyway; filing them costs a dictionary
@@ -682,6 +795,7 @@ final class Detector: @unchecked Sendable {
 
         weigh(scanned, watching: watchCPU && accounting, at: now)
         watchSwap(watching: watchMemory && accounting, traffic: traffic, used: swapUsed, at: now)
+        watchIdle(scanned, watching: watchMemory && accounting, at: now)
         if accounting && swapping != nil { scanned.memory.swapHeavy = dt }
         usage.add(scanned)
 
@@ -731,6 +845,55 @@ final class Detector: @unchecked Sendable {
         }
         top.sort { a, b in a.bytes != b.bytes ? a.bytes > b.bytes : a.name < b.name }
         return Array(top.prefix(4))
+    }
+
+    /// Costs nothing of its own while no app is listed: each app's CPU time and
+    /// the memory it held are what the history is handed on every scan. The
+    /// processes are summed, as memoryHolders does, only for an app already due.
+    private func watchIdle(_ u: Usage, watching: Bool, at now: Date) {
+        // Asleep, paused, or memory not watched: nothing is known about what
+        // the apps did across the gap, so every clock starts again.
+        guard watching, u.span > 0 else {
+            idleWatch.reset()
+            idle = nil
+            return
+        }
+        let limit = Double(settings.memoryThresholdBytes)
+        // Watched from half the threshold, so an app sitting on it is not
+        // forgotten, and its clock started again, every time it dips under.
+        var held: [String: Double] = [:]
+        for (name, byteSeconds) in u.memory.apps where byteSeconds / u.span >= limit / 2 {
+            held[name] = byteSeconds / u.span
+        }
+        let t = now.timeIntervalSinceReferenceDate
+        idleWatch.add(at: t, span: u.span, cpu: u.seconds, watching: Array(held.keys))
+        var due: [String: TimeInterval] = [:]
+        for (name, bytes) in held where bytes >= limit {
+            if let since = idleWatch.idleSince(name, at: t) { due[name] = since }
+        }
+        idle = due.isEmpty ? nil : idleHolders(due, limit: settings.memoryThresholdBytes)
+    }
+
+    /// The processes of each app that is due, largest first. A process the
+    /// allowlist covers is left out: whoever put it there meant it to be so.
+    private func idleHolders(_ due: [String: TimeInterval], limit: UInt64) -> IdleMemory? {
+        var members: [String: [IdleMemory.Member]] = [:]
+        for (pid, t) in tracks where t.lastFootprint >= Self.holderFloor {
+            guard let name = t.account, due[name] != nil, !settings.isAllowed(path: cachedPath(pid))
+            else { continue }
+            members[name, default: []].append(IdleMemory.Member(pid: pid, bytes: t.lastFootprint, startAbs: t.startAbs))
+        }
+        var holders: [IdleMemory.Holder] = []
+        for (name, m) in members {
+            let bytes = m.reduce(UInt64(0)) { $0 + $1.bytes }
+            guard bytes >= limit, let since = due[name] else { continue }
+            holders.append(IdleMemory.Holder(name: name, bytes: bytes,
+                                             members: m.sorted { $0.bytes > $1.bytes },
+                                             idleSince: Date(timeIntervalSinceReferenceDate: since)))
+        }
+        guard !holders.isEmpty else { return nil }
+        holders.sort { a, b in a.bytes != b.bytes ? a.bytes > b.bytes : a.name < b.name }
+        return IdleMemory(holders: holders)
     }
 
     /// Adds a scan to the last sustain window and says whether the machine as

@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15 # Apple Silicon; the app is arm64-only by design
+    runs-on: macos-latest # Apple Silicon; the app is arm64-only by design
     environment: release # add required reviewers in Settings → Environments
     steps:
       - uses: actions/checkout@v4

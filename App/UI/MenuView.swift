@@ -54,6 +54,17 @@ struct MenuView: View {
             }
         }
 
+        // Apps holding a lot of memory while doing nothing. Not a warning: it
+        // answers what could be closed to get memory back, for someone who has
+        // come looking. Each app is a submenu with the way to quit it.
+        if let idle = monitor.idle {
+            Divider()
+            Text("Idle and holding memory")
+            ForEach(idle.holders, id: \.name) { holder in
+                IdleHolderMenu(holder: holder, monitor: monitor)
+            }
+        }
+
         if Notifier.authorizationProblem != nil {
             Divider()
             Text("Notifications are turned off")
@@ -178,8 +189,8 @@ private struct IncidentMenu: View {
     /// so that case is refused up front.
     private func alwaysForceQuit() {
         guard ProcessActions.canSignal(pid: incident.pid) else {
-            alert("Not permitted",
-                  "\(incident.name) belongs to another user, so Idlewild cannot stop it.")
+            showAlert("Not permitted",
+                      "\(incident.name) belongs to another user, so Idlewild cannot stop it.")
             return
         }
         let restart = ProcessActions.restart(for: incident.pid, name: incident.binaryName)
@@ -188,25 +199,73 @@ private struct IncidentMenu: View {
         monitor.alwaysForceQuit(incident, rule: rule)
     }
 
-    /// A menu cannot show inline errors, so report a failure the native way.
     private func perform(_ op: () -> ProcessActions.Result) {
-        switch op() {
-        case .ok, .gone:
-            break
-        case .notPermitted:
-            alert("Not permitted",
-                  "\(incident.name) belongs to another user, so Idlewild cannot stop it.")
-        case .failed(let e):
-            alert("Could not stop \(incident.name)", "The system reported error \(e).")
+        report(op(), name: incident.name)
+    }
+}
+
+/// One idle app holding memory, as a submenu: the ways to quit it, then what
+/// it holds and since when.
+private struct IdleHolderMenu: View {
+    let holder: IdleMemory.Holder
+    @ObservedObject var monitor: Monitor
+
+    /// How many processes are listed by pid; the rest are counted.
+    private static let listed = 4
+
+    var body: some View {
+        Menu(holder.text) {
+            Button(quitTitle) { report(monitor.quit(holder, force: false), name: holder.name) }
+            Button("Force " + quitTitle) { report(monitor.quit(holder, force: true), name: holder.name) }
+            Divider()
+            Text(String(format: "Holding %@, %.0f%% of memory", formatBytes(holder.bytes), holder.share * 100))
+            // An app's footprint, like Activity Monitor's Memory column, counts
+            // what of it is compressed at full size.
+            Text("That counts what macOS has compressed, so quitting may free less")
+            Text(verbatim: "Under 1% of a core in every minute since \(since)")
+            Divider()
+            ForEach(holder.members.prefix(Self.listed), id: \.pid) { m in
+                Text(verbatim: "pid \(m.pid) \u{2014} \(formatBytes(m.bytes))")
+            }
+            if holder.members.count > Self.listed {
+                Text(verbatim: "and \(holder.members.count - Self.listed) more processes")
+            }
         }
     }
 
-    private func alert(_ title: String, _ body: String) {
-        let a = NSAlert()
-        a.messageText = title
-        a.informativeText = body
-        a.alertStyle = .warning
-        NSApp.activate(ignoringOtherApps: true)
-        a.runModal()
+    /// What quitting means here: the app, its one process, or all of them.
+    /// "Quit All 85 Processes" is the honest name for what a group of command
+    /// line programs sharing a name would get.
+    private var quitTitle: String {
+        if ProcessActions.isApp(pids: holder.members.map(\.pid)) { return "Quit \(holder.name)" }
+        return holder.members.count == 1 ? "Quit" : "Quit All \(holder.members.count) Processes"
     }
+
+    private var since: String {
+        holder.idleSince.formatted(date: holder.idleFor > 20 * 3600 ? .abbreviated : .omitted,
+                                   time: .shortened)
+    }
+}
+
+/// A menu cannot show inline errors, so report a failure the native way.
+@MainActor
+private func report(_ result: ProcessActions.Result, name: String) {
+    switch result {
+    case .ok, .gone:
+        break
+    case .notPermitted:
+        showAlert("Not permitted", "\(name) belongs to another user, so Idlewild cannot stop it.")
+    case .failed(let e):
+        showAlert("Could not stop \(name)", "The system reported error \(e).")
+    }
+}
+
+@MainActor
+private func showAlert(_ title: String, _ body: String) {
+    let a = NSAlert()
+    a.messageText = title
+    a.informativeText = body
+    a.alertStyle = .warning
+    NSApp.activate(ignoringOtherApps: true)
+    a.runModal()
 }

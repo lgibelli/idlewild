@@ -34,6 +34,11 @@ final class Monitor: ObservableObject {
     @Published private(set) var swapping: Swapping?
     @Published private(set) var swappingIgnored = false
     private var swappingShown = Date.distantPast
+    /// Apps holding a large share of memory while idle, nil the rest of the
+    /// time. Like the load it changes what the menu says and nothing else, and
+    /// is republished when the apps change, or once a minute while it lasts.
+    @Published private(set) var idle: IdleMemory?
+    private var idleShown = Date.distantPast
 
     /// What the icon shows a flame for.
     var isAlarmed: Bool { !incidents.isEmpty || (swapping != nil && !swappingIgnored) }
@@ -77,6 +82,7 @@ final class Monitor: ObservableObject {
     func pause() {
         isPaused = true
         if load != nil { load = nil }
+        if idle != nil { idle = nil }
         endSwapping()
         timer?.cancel()
         timer = nil
@@ -121,6 +127,7 @@ final class Monitor: ObservableObject {
         let load = detector.load
         let swapping = detector.swapping
         let swapWindow = detector.swapWindow
+        let idle = detector.idle
         history.record(detector.takeUsage())
 
         // Diagnosis is expensive, so it happens here on the utility queue,
@@ -142,6 +149,7 @@ final class Monitor: ObservableObject {
             self.resolve(keeping: ongoing)
             self.show(load)
             self.show(swapping, window: swapWindow)
+            self.show(idle)
             for i in enriched {
                 if let rule = i.autoQuit {
                     self.autoQuit(i, rule)
@@ -221,6 +229,39 @@ final class Monitor: ObservableObject {
             log.notice("swapping heavily: \(now.headline, privacy: .public); \(now.window.text, privacy: .public); \(formatBytes(now.usedThen), privacy: .public) of swap in use when it began; \(top, privacy: .public)")
             Notifier.post(swapping: now, enabled: settings.notificationsEnabled)
         }
+    }
+
+    /// The log says when an app joins the list and when it leaves it, so what
+    /// was listed can be checked afterwards against what the Mac was doing.
+    private func show(_ now: IdleMemory?) {
+        guard !isPaused else { return }
+        let was = idle?.holders.map(\.name) ?? []
+        let names = now?.holders.map(\.name) ?? []
+        for h in now?.holders ?? [] where !was.contains(h.name) {
+            log.notice("idle and holding memory: \(h.text, privacy: .public); \(h.members.count) processes")
+        }
+        for name in was where !names.contains(name) {
+            log.notice("no longer idle and holding memory: \(name, privacy: .public)")
+        }
+        guard names != was || (now != nil && Date().timeIntervalSince(idleShown) >= 60) else { return }
+        idle = now
+        idleShown = Date()
+    }
+
+    /// Quits an idle app from the menu. It leaves the list at once; if it is
+    /// still there at the next scan, it did not quit, and the list says so.
+    @discardableResult
+    func quit(_ holder: IdleMemory.Holder, force: Bool) -> ProcessActions.Result {
+        let r = ProcessActions.quit(holder.members, force: force)
+        switch r {
+        case .ok, .gone:
+            log.notice("\(force ? "force quit" : "quit", privacy: .public) \(holder.name, privacy: .public), \(formatBytes(holder.bytes), privacy: .public) idle for \(formatDuration(holder.idleFor), privacy: .public)")
+            let rest = idle?.holders.filter { $0.name != holder.name } ?? []
+            idle = rest.isEmpty ? nil : IdleMemory(holders: rest)
+        case .notPermitted, .failed:
+            break
+        }
+        return r
     }
 
     private func endSwapping() {
